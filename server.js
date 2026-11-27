@@ -62,6 +62,8 @@ app.use('/api/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHe
 
 const running = new Map();
 const sockets = new Map();
+const logHistory = new Map();
+const MAX_LOG_HISTORY = 200;
 const MAX_UPLOAD = 10 * 1024 * 1024;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD, files: 1 } });
 
@@ -93,8 +95,11 @@ function listServers() {
   }).filter(Boolean);
 }
 function sendLog(id, text) {
+  const chunk = String(text).slice(0, 5000);
+  let history = logHistory.get(id); if (!history) logHistory.set(id, history = []);
+  history.push(chunk); if (history.length > MAX_LOG_HISTORY) history.splice(0, history.length - MAX_LOG_HISTORY);
   const set = sockets.get(id); if (!set) return;
-  const msg = JSON.stringify({ type: 'log', text: String(text).slice(0, 5000) });
+  const msg = JSON.stringify({ type: 'log', text: chunk });
   for (const ws of set) if (ws.readyState === 1) ws.send(msg);
 }
 function getStats(id) {
@@ -145,6 +150,26 @@ function startServer(id) {
   const existing = running.get(id);
   if (existing?.child && existing.child.exitCode === null) throw new Error('Server sedang berjalan');
   const cwd = serverDir(id);
+  // Upgrade only the exact built-in demo file from older panel versions. Never overwrite user code.
+  if (meta.runtime === 'node') {
+    const entry = path.join(cwd, 'index.js');
+    if (fs.existsSync(entry)) {
+      const source = fs.readFileSync(entry, 'utf8').trim();
+      if (/^console\.log\([\"']Bot berjalan[\"']\);?$/.test(source)) {
+        fs.writeFileSync(entry, `console.log('Demo server aktif. Proses tetap berjalan.');\nconst keepAlive = setInterval(() => {}, 60_000);\nfor (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(keepAlive); process.exit(0); });\n`);
+        sendLog(id, '[panel] Template demo lama diperbarui agar proses tetap aktif.\n');
+      }
+    }
+  } else if (meta.runtime === 'python') {
+    const entry = path.join(cwd, 'main.py');
+    if (fs.existsSync(entry)) {
+      const source = fs.readFileSync(entry, 'utf8').trim();
+      if (/^print\([\"']Bot berjalan[\"']\)$/.test(source)) {
+        fs.writeFileSync(entry, `import signal\nimport time\n\nprint('Demo server aktif. Proses tetap berjalan.', flush=True)\nsignal.signal(signal.SIGTERM, lambda *_: exit(0))\nsignal.signal(signal.SIGINT, lambda *_: exit(0))\nwhile True:\n    time.sleep(60)\n`);
+        sendLog(id, '[panel] Template demo lama diperbarui agar proses tetap aktif.\n');
+      }
+    }
+  }
   const cmd = String(meta.startup || '').trim();
   if (!cmd) throw new Error('Perintah startup belum diatur');
   const proc = { child: null, startedAt: Date.now(), autoStopping: false, stopping: false, restartCount: 0, forceKillTimer: null };
@@ -245,7 +270,7 @@ app.post('/api/servers', (req, res) => {
     const dir = serverDir(id); fs.mkdirSync(dir, { recursive: true });
     const meta = { id, ownerId: req.session.userId || 'admin', name, runtime, startup: String(req.body.startup || (runtime === 'python' ? 'python3 main.py' : 'node index.js')).slice(0, 300), note: String(req.body.note || '').slice(0, 180), memoryMB: Number(req.body.memoryMB || 512), cpuPercent: Number(req.body.cpuPercent || 10), port: 0, autoRestart: !!req.body.autoRestart, createdAt: new Date().toISOString() };
     writeMeta(meta);
-    fs.writeFileSync(path.join(dir, runtime === 'python' ? 'main.py' : 'index.js'), runtime === 'python' ? 'print("Bot berjalan")\n' : 'console.log("Bot berjalan");\n');
+    fs.writeFileSync(path.join(dir, runtime === 'python' ? 'main.py' : 'index.js'), runtime === 'python' ? 'import time\nprint("Demo server aktif. Proses tetap berjalan.", flush=True)\nwhile True: time.sleep(60)\n' : 'console.log("Demo server aktif. Proses tetap berjalan.");\nsetInterval(() => {}, 60_000);\n');
     res.json({ ok: true, server: meta });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -450,14 +475,14 @@ server.on('upgrade', (request, socket, head) => {
   const match = pathname.match(/^\/ws\/servers\/([a-zA-Z0-9_-]{1,48})$/);
   if (!match) return socket.destroy();
   const cookies = cookie.parse(request.headers.cookie || '');
-  const sid = cookies['kyamz.sid'];
+  const sid = cookies['roxylabs.ptero.sid'];
   if (!sid) return socket.destroy();
   sessionMiddleware(request, { headersSent: false, statusCode: 200, getHeader: () => undefined, setHeader: () => {}, end: () => {}, writeHead: () => {} }, () => {
     // express-session attaches the loaded session; cookie parser/session middleware validates it.
     if (!request.session?.authenticated) return socket.destroy();
     wss.handleUpgrade(request, socket, head, ws => {
       const id = match[1]; let set = sockets.get(id); if (!set) sockets.set(id, set = new Set()); set.add(ws);
-      ws.send(JSON.stringify({ type: 'log', text: `[panel] Console tersambung.\n` }));
+      ws.send(JSON.stringify({ type: 'log', text: `[panel] Console tersambung.\n${(logHistory.get(id) || []).join('')}` }));
       ws.on('close', () => { set.delete(ws); if (!set.size) sockets.delete(id); });
     });
   });
