@@ -28,3 +28,11 @@ h1,h2,h3,b,strong { letter-spacing: -0.025em; }
 input,select,textarea { font:inherit; }
 :focus-visible { outline:2px solid rgba(57,194,208,.8); outline-offset:2px; }
 .admin-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin:18px 0}.panel-card{background:var(--card,#111114);border:1px solid var(--border,#29292f);border-radius:16px;padding:20px;margin:16px 0}.panel-card h2{font-size:17px;margin:0 0 16px}.panel-card label{display:block;margin:12px 0;color:var(--muted,#999)}.panel-card input{display:block;width:100%;margin-top:7px;padding:12px;border:1px solid var(--border,#333);border-radius:10px;background:var(--bg,#09090b);color:inherit}.admin-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border,#29292f)}.admin-row small{display:block;color:var(--muted,#999);font-size:12px}.admin-only.hidden{display:none!important}#newAdminKey{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#09090b;border-radius:10px}
+
+
+/* Upload progress indicator */
+.upload-progress{margin:14px 0;padding:14px 16px;border:1px solid var(--border,#2b2b31);border-radius:12px;background:var(--panel,#111114)}
+.upload-progress-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px;font-size:13px}
+.upload-progress-head span{color:var(--muted,#a1a1aa);text-align:right}
+.upload-progress-track{height:7px;border-radius:99px;overflow:hidden;background:#27272a}
+.upload-progress-track span{display:block;height:100%;width:0;background:#8b5cf6;border-radius:99px;transition:width .12s linear}
