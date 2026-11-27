@@ -36,3 +36,49 @@ input,select,textarea { font:inherit; }
 .upload-progress-head span{color:var(--muted,#a1a1aa);text-align:right}
 .upload-progress-track{height:7px;border-radius:99px;overflow:hidden;background:#27272a}
 .upload-progress-track span{display:block;height:100%;width:0;background:#8b5cf6;border-radius:99px;transition:width .12s linear}
+
+/* Responsive refinements: preserve the dark panel while adapting to phones and desktops. */
+.web-confirm{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px)}
+.web-confirm.hidden{display:none!important}
+.web-confirm-card{width:min(100%,440px);padding:26px;border:1px solid #34343c;border-radius:18px;background:#141418;box-shadow:0 24px 90px #000b;animation:confirm-in .16s ease-out}
+.web-confirm-icon{width:42px;height:42px;display:grid;place-items:center;border:1px solid #71313a;border-radius:12px;background:#35151b;color:#ff8792;font-size:22px;font-weight:800}
+.web-confirm-card h2{margin:18px 0 8px;font-size:20px}
+.web-confirm-card p{margin:0;color:#a5a5af;line-height:1.65;overflow-wrap:anywhere}
+.web-confirm-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:24px}
+body.confirm-open{overflow:hidden}
+@keyframes confirm-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
+.file-row{min-width:0}
+.file-name{overflow-wrap:anywhere;word-break:break-word}
+@media(min-width:701px) and (max-width:1100px){.sidebar{width:210px}.main{margin-left:210px;width:calc(100% - 210px)}.page{padding:28px 24px}.topbar{padding:0 24px}.resource-grid{gap:18px}.server-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){
+  .page{padding:20px 13px}
+  .topbar{padding:0 12px;gap:8px}
+  .crumb{font-size:11px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .top-actions .btn{white-space:nowrap;padding:9px 10px}
+  .resource-grid{grid-template-columns:minmax(0,1fr);gap:15px}
+  .stat-row{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .stat{min-width:0;padding:11px 9px}
+  .stat small{font-size:9px}
+  .stat strong{font-size:19px}
+  .detail-tabs{overflow-x:auto;white-space:nowrap;scrollbar-width:none}
+  .detail-tabs::-webkit-scrollbar{display:none}
+  .control-box{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .file-row{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:8px;padding:10px 8px}
+  .file-row .file-size{grid-column:3;grid-row:2}
+  .file-row [data-delete],.file-row [data-extract]{grid-column:4}
+  .file-name{text-align:left;min-width:0}
+  .file-actions{display:flex;flex-wrap:wrap;gap:7px}
+  .file-actions .btn{flex:1;min-width:calc(50% - 7px)}
+  .admin-row{align-items:flex-start;flex-wrap:wrap}
+  .admin-row .btn{margin-left:auto}
+  .web-confirm{align-items:end;padding:12px}
+  .web-confirm-card{width:100%;border-radius:18px 18px 12px 12px;padding:22px;max-height:calc(100dvh - 24px);overflow:auto}
+  .web-confirm-actions .btn{flex:1;min-height:44px}
+}
+@media(max-width:380px){
+  .stat-row{grid-template-columns:1fr}
+  .stat{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .stat span{display:none}
+  .top-actions .btn{font-size:9px;padding:8px}
+  .control-box{grid-template-columns:1fr}
+}
