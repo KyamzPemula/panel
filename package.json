@@ -1,8 +1,8 @@
 {
-  "name": "kyamz-personal-panel",
+  "name": "roxylabs-ptero",
   "version": "1.0.0",
   "private": true,
-  "description": "Single-account personal Node.js/Python bot panel for Railway",
+  "description": "Personal Node.js/Python server panel; source intended for open-source distribution",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

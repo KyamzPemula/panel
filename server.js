@@ -17,11 +17,13 @@ const AdmZip = require('adm-zip');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const USERNAME = process.env.PANEL_USERNAME || 'KYAMZ';
+const USERNAME = process.env.PANEL_USERNAME || 'kyamzdevs@roxy.id';
 const PASSWORD_HASH = process.env.PANEL_PASSWORD_HASH || 'scrypt$3fc273cf4c1896a0f6c0f45d358a61c1$92f3f6bfd89ddd0c16cb2e1add5bfa176becfdc3030c283b527258fefae949a865cb36e265034eadd461f65c3072a8a8d2273cea6246fedc825488a93d893f39';
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '.data'));
 const SERVERS_DIR = path.join(DATA_DIR, 'servers');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const KEYS_FILE = path.join(DATA_DIR, 'api-keys.json');
 const execFileAsync = promisify(execFile);
 async function verifyPassword(password, encoded) {
   try {
@@ -38,13 +40,17 @@ if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
   process.exit(1);
 }
 fs.mkdirSync(SERVERS_DIR, { recursive: true });
+for (const [file, initial] of [[USERS_FILE, []], [KEYS_FILE, []]]) { if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify(initial, null, 2), { mode: 0o600 }); }
+const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const writeJson = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
+const hashSecret = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 
 app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 const sessionMiddleware = session({
-  name: 'kyamz.sid',
+  name: 'roxylabs.ptero.sid',
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
@@ -169,19 +175,34 @@ function startServer(id) {
 
 app.post('/api/login', async (req, res) => {
   const { username, password } = req.body || {};
-  const validPassword = await verifyPassword(String(password || ''), PASSWORD_HASH);
-  if (typeof username !== 'string' || typeof password !== 'string' || username !== USERNAME || !validPassword) {
-    return res.status(401).json({ error: 'Username atau password salah.' });
-  }
+  if (typeof username !== 'string' || typeof password !== 'string') return res.status(401).json({ error: 'Email atau password salah.' });
+  const email = username.trim().toLowerCase();
+  const isAdmin = email === USERNAME.toLowerCase() && await verifyPassword(password, PASSWORD_HASH);
+  const user = readJson(USERS_FILE).find(u => u.email === email && !u.disabled && u.passwordHash === hashSecret(password));
+  if (!isAdmin && !user) return res.status(401).json({ error: 'Email atau password salah.' });
   req.session.regenerate(err => {
     if (err) return res.status(500).json({ error: 'Gagal membuat sesi.' });
-    req.session.authenticated = true;
-    req.session.save(() => res.json({ ok: true, username: USERNAME }));
+    req.session.authenticated = true; req.session.role = isAdmin ? 'admin' : 'user'; req.session.userId = isAdmin ? 'admin' : user.id; req.session.email = email;
+    req.session.save(() => res.json({ ok: true, username: email, role: req.session.role }));
   });
 });
 app.post('/api/logout', auth, (req, res) => req.session.destroy(() => res.json({ ok: true })));
-app.get('/api/me', (req, res) => res.json({ authenticated: !!req.session?.authenticated, username: USERNAME }));
+app.get('/api/me', (req, res) => res.json({ authenticated: !!req.session?.authenticated, username: req.session?.email || USERNAME, role: req.session?.role || null }));
 app.use('/api', auth);
+function requireAdmin(req, res, next) { if (req.session?.role === 'admin') return next(); return res.status(403).json({ error: 'Khusus admin.' }); }
+app.get('/api/admin/users', requireAdmin, (req, res) => { const users = readJson(USERS_FILE).map(({passwordHash, ...u}) => u); res.json({ total: users.length, users }); });
+app.post('/api/admin/users', requireAdmin, (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase(), password = String(req.body.password || '');
+  if (!/^[a-z0-9._%+-]+@roxy\.id$/.test(email)) return res.status(400).json({error:'Email harus menggunakan domain @roxy.id.'});
+  if (password.length < 12) return res.status(400).json({error:'Password minimal 12 karakter.'});
+  const users = readJson(USERS_FILE); if (users.some(u => u.email === email) || email === USERNAME.toLowerCase()) return res.status(409).json({error:'Email sudah digunakan.'});
+  const user = {id:crypto.randomUUID(), email, passwordHash:hashSecret(password), createdAt:new Date().toISOString(), disabled:false}; users.push(user); writeJson(USERS_FILE, users); res.status(201).json({ok:true,user:{id:user.id,email:user.email,createdAt:user.createdAt,disabled:false}});
+});
+app.patch('/api/admin/users/:id', requireAdmin, (req,res) => { const users=readJson(USERS_FILE), user=users.find(u=>u.id===req.params.id); if(!user)return res.status(404).json({error:'User tidak ditemukan.'}); user.disabled=!!req.body.disabled; writeJson(USERS_FILE,users); res.json({ok:true}); });
+app.get('/api/admin/keys', requireAdmin, (req,res)=>res.json(readJson(KEYS_FILE).map(({hash,...k})=>k)));
+app.post('/api/admin/keys', requireAdmin, (req,res)=>{ const label=String(req.body.label||'Bot CAPI').slice(0,60); const secret='roxy_capi_'+crypto.randomBytes(32).toString('hex'); const keys=readJson(KEYS_FILE); keys.push({id:crypto.randomUUID(),label,hash:hashSecret(secret),createdAt:new Date().toISOString(),last4:secret.slice(-4)}); writeJson(KEYS_FILE,keys); res.status(201).json({ok:true,key:secret,message:'Simpan sekarang. Kunci lengkap tidak akan ditampilkan lagi.'}); });
+app.delete('/api/admin/keys/:id', requireAdmin, (req,res)=>{writeJson(KEYS_FILE,readJson(KEYS_FILE).filter(k=>k.id!==req.params.id));res.json({ok:true});});
+app.post('/api/bot/users', (req,res)=>{ const token=String(req.get('x-capi-key')||''); const keys=readJson(KEYS_FILE); if(!token || !keys.some(k=>k.hash===hashSecret(token))) return res.status(401).json({error:'CAPI key tidak valid.'}); const email=String(req.body.email||'').trim().toLowerCase(), password=String(req.body.password||''); if(!/^[a-z0-9._%+-]+@roxy\.id$/.test(email)||password.length<12)return res.status(400).json({error:'Email @roxy.id dan password minimal 12 karakter diperlukan.'}); const users=readJson(USERS_FILE); if(users.some(u=>u.email===email)||email===USERNAME.toLowerCase())return res.status(409).json({error:'Email sudah digunakan.'}); const user={id:crypto.randomUUID(),email,passwordHash:hashSecret(password),createdAt:new Date().toISOString(),disabled:false};users.push(user);writeJson(USERS_FILE,users);res.status(201).json({ok:true,user:{id:user.id,email:user.email}}); });
 
 function readContainerMemoryMB() {
   // Prefer the container's cgroup memory limits/usage (Railway), not the
@@ -222,7 +243,7 @@ app.post('/api/servers', (req, res) => {
     if (!name) return res.status(400).json({ error: 'Nama server wajib diisi.' });
     const id = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const dir = serverDir(id); fs.mkdirSync(dir, { recursive: true });
-    const meta = { id, name, runtime, startup: String(req.body.startup || (runtime === 'python' ? 'python3 main.py' : 'node index.js')).slice(0, 300), note: String(req.body.note || '').slice(0, 180), memoryMB: Number(req.body.memoryMB || 512), cpuPercent: Number(req.body.cpuPercent || 10), port: 0, autoRestart: !!req.body.autoRestart, createdAt: new Date().toISOString() };
+    const meta = { id, ownerId: req.session.userId || 'admin', name, runtime, startup: String(req.body.startup || (runtime === 'python' ? 'python3 main.py' : 'node index.js')).slice(0, 300), note: String(req.body.note || '').slice(0, 180), memoryMB: Number(req.body.memoryMB || 512), cpuPercent: Number(req.body.cpuPercent || 10), port: 0, autoRestart: !!req.body.autoRestart, createdAt: new Date().toISOString() };
     writeMeta(meta);
     fs.writeFileSync(path.join(dir, runtime === 'python' ? 'main.py' : 'index.js'), runtime === 'python' ? 'print("Bot berjalan")\n' : 'console.log("Bot berjalan");\n');
     res.json({ ok: true, server: meta });
