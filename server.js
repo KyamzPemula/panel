@@ -92,7 +92,9 @@ function listServers() {
   return fs.readdirSync(SERVERS_DIR, { withFileTypes: true }).filter(x => x.isDirectory()).map(x => {
     try {
       const m = readMeta(x.name), proc = running.get(m.id);
-      return { ...m, status: proc && proc.child && proc.child.exitCode === null ? 'running' : 'stopped', pid: proc?.child?.pid || null };
+      const record = proc ? null : readProcessRecord(m.id);
+      const pid = Number(proc?.groupPid || proc?.child?.pid || (recordIsCurrent(record) ? record.pid : 0)) || null;
+      return { ...m, status: pid ? 'running' : 'stopped', pid };
     } catch { return null; }
   }).filter(Boolean);
 }
@@ -113,22 +115,137 @@ function getStats(id) {
       const m = stat.match(/VmRSS:\s+(\d+)\s+kB/); if (m) memoryMB = Math.round(Number(m[1]) / 1024 * 10) / 10;
     } catch {}
   }
-  return { memoryMB, uptime: proc?.startedAt ? Math.floor((Date.now() - proc.startedAt) / 1000) : 0 };
+  const record = proc ? null : readProcessRecord(id);
+  const startedAt = proc?.startedAt || (recordIsCurrent(record) ? record.startedAt : 0);
+  return { memoryMB, uptime: startedAt ? Math.floor((Date.now() - startedAt) / 1000) : 0 };
 }
-function signalProcessGroup(proc, signal) {
-  const pid = proc?.child?.pid;
-  if (!pid) return false;
+
+function processRecordPath(id) { return path.join(serverDir(id), '.panel-process.json'); }
+function readProcessRecord(id) {
+  try { return JSON.parse(fs.readFileSync(processRecordPath(id), 'utf8')); } catch { return null; }
+}
+function writeProcessRecord(id, pid) {
+  let startTicks = null;
   try {
-    // Child dijalankan detached sehingga PID-nya menjadi process-group ID.
-    // Kirim sinyal ke seluruh group: shell, npm, dan node bot sekaligus.
-    process.kill(-pid, signal);
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const tail = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    startTicks = tail[19] || null; // Linux stat field 22 (starttime)
+  } catch {}
+  const record = { pid: Number(pid), startTicks, serverId: id, startedAt: Date.now() };
+  try { fs.writeFileSync(processRecordPath(id), JSON.stringify(record), { mode: 0o600 }); } catch {}
+  return record;
+}
+function removeProcessRecord(id, pid) {
+  const record = readProcessRecord(id);
+  if (!record || !pid || Number(record.pid) === Number(pid)) {
+    try { fs.unlinkSync(processRecordPath(id)); } catch {}
+  }
+}
+function groupIsAlive(pid) {
+  if (!pid || !Number.isInteger(Number(pid)) || Number(pid) <= 1) return false;
+  try { process.kill(-Number(pid), 0); return true; }
+  catch (e) { return e.code === 'EPERM'; }
+}
+function groupBelongsToServer(groupPid, id) {
+  // If the shell leader exited but descendants remain in its process group,
+  // identify them through inherited PANEL_SERVER_ID/cwd before signaling.
+  try {
+    const expectedDir = serverDir(id);
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      let stat;
+      try { stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8'); } catch { continue; }
+      const tail = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+      if (Number(tail[2]) !== Number(groupPid)) continue; // pgrp = stat field 5
+      try {
+        const env = fs.readFileSync(`/proc/${entry}/environ`, 'utf8');
+        if (env.split('\0').includes(`PANEL_SERVER_ID=${id}`)) return true;
+      } catch {}
+      try {
+        const cwd = fs.realpathSync(`/proc/${entry}/cwd`);
+        if (cwd === expectedDir || cwd.startsWith(expectedDir + path.sep)) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+function recordIsCurrent(record) {
+  if (!record || !groupIsAlive(Number(record.pid))) return false;
+  if (record.startTicks) {
+    try {
+      const stat = fs.readFileSync(`/proc/${record.pid}/stat`, 'utf8');
+      const tail = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+      if (tail[19] && tail[19] !== String(record.startTicks)) return false;
+    } catch {
+      return groupBelongsToServer(Number(record.pid), record.serverId);
+    }
+  }
+  return true;
+}
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function waitForGroupExit(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!groupIsAlive(pid)) return true;
+    await sleep(200);
+  }
+  return !groupIsAlive(pid);
+}
+async function terminateGroup(pid, child = null, graceMs = 5000, killWaitMs = 5000, id = null) {
+  if (!pid || !groupIsAlive(pid)) {
+    if (child && child.exitCode === null) {
+      try { child.kill('SIGTERM'); } catch {}
+    }
     return true;
-  } catch (error) {
+  }
+  try { process.kill(-Number(pid), 'SIGTERM'); } catch (e) {
+    if (e.code !== 'ESRCH') { try { child?.kill('SIGTERM'); } catch {} }
+  }
+  let gone = await waitForGroupExit(Number(pid), graceMs);
+  if (!gone) {
+    if (id) sendLog(id, '[panel] Process group masih aktif; mengirim SIGKILL ke seluruh grup...\n');
+    try { process.kill(-Number(pid), 'SIGKILL'); } catch (e) {
+      if (e.code !== 'ESRCH') { try { child?.kill('SIGKILL'); } catch {} }
+    }
+    gone = await waitForGroupExit(Number(pid), killWaitMs);
+  }
+  return gone;
+}
+
+function signalProcessGroup(proc, signal) {
+  const pid = Number(proc?.groupPid || proc?.child?.pid);
+  if (!pid) return false;
+  try { process.kill(-pid, signal); return true; }
+  catch (error) {
     if (error.code !== 'ESRCH') {
-      try { proc.child.kill(signal); return true; } catch {}
+      try { proc.child?.kill(signal); return true; } catch {}
     }
     return false;
   }
+}
+function stopServer(id, force = false) {
+  const p = running.get(id);
+  const record = p ? null : readProcessRecord(id);
+  const pid = Number(p?.groupPid || p?.child?.pid || (recordIsCurrent(record) ? record.pid : 0));
+  if (!pid) { removeProcessRecord(id); return false; }
+  if (p) { p.autoStopping = true; p.stopping = true; }
+  if (force) {
+    // Kill is intentionally synchronous at request level; the caller waits via the async route.
+    signalProcessGroup(p || { groupPid: pid }, 'SIGKILL');
+  } else {
+    signalProcessGroup(p || { groupPid: pid }, 'SIGTERM');
+    if (p) {
+      clearTimeout(p.forceKillTimer);
+      p.forceKillTimer = setTimeout(() => {
+        if (groupIsAlive(pid)) {
+          sendLog(id, '[panel] Proses belum berhenti; mengirim SIGKILL ke seluruh process group.\n');
+          signalProcessGroup(p, 'SIGKILL');
+        }
+      }, 5000);
+      p.forceKillTimer.unref();
+    }
+  }
+  return true;
 }
 function stopServer(id, force = false) {
   const p = running.get(id); if (!p || !p.child) return false;
@@ -151,6 +268,9 @@ function startServer(id) {
   const meta = readMeta(id);
   const existing = running.get(id);
   if (existing?.child && existing.child.exitCode === null) throw new Error('Server sedang berjalan');
+  const persisted = readProcessRecord(id);
+  if (recordIsCurrent(persisted)) throw new Error(`Process group lama masih aktif (PID ${persisted.pid}). Hentikan dulu sebelum start agar session tidak dipakai ganda.`);
+  removeProcessRecord(id);
   const cwd = serverDir(id);
   // Upgrade only the exact built-in demo file from older panel versions. Never overwrite user code.
   if (meta.runtime === 'node') {
@@ -174,14 +294,17 @@ function startServer(id) {
   }
   const cmd = String(meta.startup || '').trim();
   if (!cmd) throw new Error('Perintah startup belum diatur');
-  const proc = { child: null, startedAt: Date.now(), autoStopping: false, stopping: false, restartCount: 0, forceKillTimer: null, closed: false };
+  const proc = { child: null, groupPid: null, processRecord: null, startedAt: Date.now(), autoStopping: false, stopping: false, restartCount: 0, forceKillTimer: null, closed: false };
   // This command is intentionally owner-configurable: only the authenticated personal panel can call it.
   const child = spawn('/bin/sh', ['-lc', cmd], {
     cwd, shell: false, env: { ...process.env, PORT: String(meta.port || process.env.PORT || 3000), PANEL_SERVER_ID: id },
     stdio: ['pipe', 'pipe', 'pipe'], detached: true
   });
-  proc.child = child; running.set(id, proc);
-  sendLog(id, `[panel] Menjalankan: ${cmd}\n`);
+  proc.child = child;
+  proc.groupPid = child.pid;
+  proc.processRecord = writeProcessRecord(id, child.pid);
+  running.set(id, proc);
+  sendLog(id, `[panel] Menjalankan: ${cmd} (PID ${child.pid})\n`);
   child.stdout.on('data', b => sendLog(id, b.toString()));
   child.stderr.on('data', b => sendLog(id, b.toString()));
   child.on('error', e => sendLog(id, `[error] ${e.message}\n`));
@@ -189,11 +312,13 @@ function startServer(id) {
   child.on('exit', (code, signal) => {
     clearTimeout(proc.forceKillTimer);
     sendLog(id, `\n[panel] Proses berhenti (code=${code}, signal=${signal || '-'})\n`);
+    if (!groupIsAlive(proc.groupPid)) removeProcessRecord(id, proc.groupPid);
+    else sendLog(id, `[panel] Shell PID ${proc.groupPid} berhenti tetapi process group masih aktif; record dipertahankan agar tidak start duplikat.\n`);
     const latest = running.get(id);
     if (latest === proc) {
       running.delete(id);
       let current; try { current = readMeta(id); } catch { return; }
-      if (current.autoRestart && !proc.autoStopping) {
+      if (current.autoRestart && !proc.autoStopping && !groupIsAlive(proc.groupPid)) {
         setTimeout(() => { try { sendLog(id, '[panel] Auto-restart...\n'); startServer(id); } catch (e) { sendLog(id, `[panel] Restart gagal: ${e.message}\n`); } }, 2500).unref();
       }
     }
@@ -278,13 +403,17 @@ app.post('/api/servers', (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.get('/api/servers/:id', (req, res) => {
-  try { const m = readMeta(req.params.id); res.json({ ...m, status: running.has(m.id) ? 'running' : 'stopped', stats: getStats(m.id) }); }
-  catch (e) { res.status(404).json({ error: 'Server tidak ditemukan.' }); }
+  try {
+    const m = readMeta(req.params.id), proc = running.get(m.id), record = proc ? null : readProcessRecord(m.id);
+    const pid = Number(proc?.groupPid || proc?.child?.pid || (recordIsCurrent(record) ? record.pid : 0)) || null;
+    res.json({ ...m, status: pid ? 'running' : 'stopped', pid, stats: getStats(m.id) });
+  } catch (e) { res.status(404).json({ error: 'Server tidak ditemukan.' }); }
 });
 app.patch('/api/servers/:id', (req, res) => {
   try {
     const m = readMeta(req.params.id);
-    if (running.has(m.id)) return res.status(409).json({ error: 'Stop server sebelum mengubah pengaturan.' });
+    const persisted = readProcessRecord(m.id);
+    if (running.has(m.id) || recordIsCurrent(persisted)) return res.status(409).json({ error: 'Stop server sebelum mengubah pengaturan.' });
     if (req.body.name !== undefined) m.name = String(req.body.name).trim().slice(0, 60) || m.name;
     if (req.body.startup !== undefined) m.startup = String(req.body.startup).slice(0, 300);
     if (req.body.note !== undefined) m.note = String(req.body.note).slice(0, 180);
@@ -294,56 +423,81 @@ app.patch('/api/servers/:id', (req, res) => {
     writeMeta(m); res.json({ ok: true, server: m });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-app.post('/api/servers/:id/start', (req, res) => { try { res.json({ ok: true, pid: startServer(req.params.id) }); } catch (e) { res.status(400).json({ error: e.message }); } });
-app.post('/api/servers/:id/stop', (req, res) => res.json({ ok: stopServer(req.params.id) }));
-app.post('/api/servers/:id/kill', (req, res) => res.json({ ok: stopServer(req.params.id, true) }));
-app.post('/api/servers/:id/restart', async (req, res) => {
-  const id = req.params.id;
-  if (restartJobs.has(id)) return res.status(409).json({ error: 'Restart server ini sedang berlangsung.' });
+async function runServerAction(id, action) {
+  if (restartJobs.has(id)) throw Object.assign(new Error('Aksi server sedang berlangsung. Tunggu hingga selesai.'), { status: 409 });
   const job = (async () => {
-    const proc = running.get(id);
-    if (proc?.child && proc.child.exitCode === null) {
-      // Matikan seluruh process group (shell + npm/node/python), lalu tunggu
-      // event close, bukan hanya exit shell. Ini mencegah proses lama masih
-      // memegang file/session lock ketika instance baru mulai.
-      proc.autoStopping = true;
-      proc.stopping = true;
-      signalProcessGroup(proc, 'SIGTERM');
-      const waitClose = ms => new Promise(resolve => {
-        if (proc.closed || proc.child.exitCode !== null) return resolve(true);
-        let timer;
-        const done = () => { clearTimeout(timer); proc.child.removeListener('close', done); resolve(true); };
-        proc.child.once('close', done);
-        timer = setTimeout(() => { proc.child.removeListener('close', done); resolve(false); }, ms);
-      });
-      let closed = await waitClose(6000);
-      if (!closed) {
-        sendLog(id, '[panel] Proses belum menutup; mengirim SIGKILL ke process group...\n');
-        signalProcessGroup(proc, 'SIGKILL');
-        closed = await waitClose(4000);
+    if (action === 'start') {
+      const old = running.get(id);
+      const record = old ? null : readProcessRecord(id);
+      const pid = Number(old?.groupPid || old?.child?.pid || (recordIsCurrent(record) ? record.pid : 0));
+      if (pid && groupIsAlive(pid)) {
+        const stopped = await terminateGroup(pid, old?.child || null, 5000, 5000, id);
+        if (!stopped) throw Object.assign(new Error(`Process group PID ${pid} belum berhenti; start dibatalkan agar tidak terjadi session lock ganda.`), { status: 504 });
+        if (old) {
+          clearTimeout(old.forceKillTimer);
+          if (running.get(id) === old) running.delete(id);
+        }
+        removeProcessRecord(id, pid);
       }
-      if (!closed && proc.child.exitCode === null) {
-        throw Object.assign(new Error('Proses lama masih hidup setelah SIGTERM dan SIGKILL. Restart dibatalkan agar tidak membuat instance ganda.'), { status: 504 });
+      return startServer(id);
+    }
+    if (action === 'stop' || action === 'kill') {
+      const old = running.get(id);
+      const record = old ? null : readProcessRecord(id);
+      const pid = Number(old?.groupPid || old?.child?.pid || (recordIsCurrent(record) ? record.pid : 0));
+      if (!pid) { removeProcessRecord(id); return { ok: true, stopped: false }; }
+      if (old) { old.autoStopping = true; old.stopping = true; }
+      const stopped = await terminateGroup(pid, old?.child || null, action === 'kill' ? 0 : 5000, 5000, id);
+      if (!stopped) throw Object.assign(new Error(`Process group PID ${pid} masih aktif setelah dihentikan.`), { status: 504 });
+      if (old) {
+        clearTimeout(old.forceKillTimer);
+        if (running.get(id) === old) running.delete(id);
       }
-      clearTimeout(proc.forceKillTimer);
-      if (running.get(id) === proc) running.delete(id);
+      removeProcessRecord(id, pid);
+      return { ok: true, stopped: true };
     }
-    // Pastikan tidak ada proses tercatat aktif sebelum startServer dipanggil.
-    const current = running.get(id);
-    if (current?.child && current.child.exitCode === null) {
-      throw Object.assign(new Error('Proses server masih aktif; restart dibatalkan.'), { status: 409 });
+    if (action === 'restart') {
+      const old = running.get(id);
+      const record = old ? null : readProcessRecord(id);
+      const pid = Number(old?.groupPid || old?.child?.pid || (recordIsCurrent(record) ? record.pid : 0));
+      if (pid) {
+        if (old) { old.autoStopping = true; old.stopping = true; }
+        const stopped = await terminateGroup(pid, old?.child || null, 6000, 6000, id);
+        if (!stopped) throw Object.assign(new Error(`Process group PID ${pid} belum berhenti setelah SIGTERM/SIGKILL. Restart dibatalkan agar session tidak dipakai ganda.`), { status: 504 });
+        if (old) {
+          clearTimeout(old.forceKillTimer);
+          if (running.get(id) === old) running.delete(id);
+        }
+        removeProcessRecord(id, pid);
+      }
+      const lingering = readProcessRecord(id);
+      if (recordIsCurrent(lingering)) throw Object.assign(new Error(`Process group PID ${lingering.pid} masih aktif. Restart dibatalkan.`), { status: 409 });
+      removeProcessRecord(id);
+      return startServer(id);
     }
-    return startServer(id);
+    throw new Error('Aksi tidak dikenal.');
   })();
   restartJobs.set(id, job);
+  try { return await job; }
+  finally { if (restartJobs.get(id) === job) restartJobs.delete(id); }
+}
+app.post('/api/servers/:id/start', async (req, res) => {
+  try { res.json({ ok: true, pid: await runServerAction(req.params.id, 'start') }); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+app.post('/api/servers/:id/stop', async (req, res) => {
+  try { res.json(await runServerAction(req.params.id, 'stop')); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+app.post('/api/servers/:id/kill', async (req, res) => {
+  try { res.json(await runServerAction(req.params.id, 'kill')); }
+  catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+});
+app.post('/api/servers/:id/restart', async (req, res) => {
   try {
-    const pid = await job;
+    const pid = await runServerAction(req.params.id, 'restart');
     res.json({ ok: true, pid, status: 'restarted' });
-  } catch (e) {
-    res.status(e.status || 400).json({ error: e.message });
-  } finally {
-    if (restartJobs.get(id) === job) restartJobs.delete(id);
-  }
+  } catch (e) { res.status(e.status || 400).json({ error: e.message }); }
 });
 app.delete('/api/servers/:id', (req, res) => {
   try { const id = req.params.id; stopServer(id, true); fs.rmSync(serverDir(id), { recursive: true, force: true }); res.json({ ok: true }); }
@@ -355,7 +509,7 @@ app.get('/api/servers/:id/files', (req, res) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true }).map(d => {
       const full = path.join(dir, d.name); let size = 0; try { size = d.isFile() ? fs.statSync(full).size : 0; } catch {}
       return { name: d.name, type: d.isDirectory() ? 'directory' : 'file', size };
-    }).filter(x => x.name !== 'panel.json').sort((a,b) => a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'directory' ? -1 : 1);
+    }).filter(x => x.name !== 'panel.json' && x.name !== '.panel-process.json').sort((a,b) => a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'directory' ? -1 : 1);
     res.json({ path: String(req.query.path || ''), entries });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
