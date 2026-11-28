@@ -61,6 +61,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use('/api/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
 
 const running = new Map();
+// Satu proses restart per server agar klik berulang tidak meluncurkan instance ganda.
+const restartJobs = new Map();
 const sockets = new Map();
 const logHistory = new Map();
 const MAX_LOG_HISTORY = 200;
@@ -172,7 +174,7 @@ function startServer(id) {
   }
   const cmd = String(meta.startup || '').trim();
   if (!cmd) throw new Error('Perintah startup belum diatur');
-  const proc = { child: null, startedAt: Date.now(), autoStopping: false, stopping: false, restartCount: 0, forceKillTimer: null };
+  const proc = { child: null, startedAt: Date.now(), autoStopping: false, stopping: false, restartCount: 0, forceKillTimer: null, closed: false };
   // This command is intentionally owner-configurable: only the authenticated personal panel can call it.
   const child = spawn('/bin/sh', ['-lc', cmd], {
     cwd, shell: false, env: { ...process.env, PORT: String(meta.port || process.env.PORT || 3000), PANEL_SERVER_ID: id },
@@ -183,6 +185,7 @@ function startServer(id) {
   child.stdout.on('data', b => sendLog(id, b.toString()));
   child.stderr.on('data', b => sendLog(id, b.toString()));
   child.on('error', e => sendLog(id, `[error] ${e.message}\n`));
+  child.on('close', () => { proc.closed = true; });
   child.on('exit', (code, signal) => {
     clearTimeout(proc.forceKillTimer);
     sendLog(id, `\n[panel] Proses berhenti (code=${code}, signal=${signal || '-'})\n`);
@@ -296,19 +299,51 @@ app.post('/api/servers/:id/stop', (req, res) => res.json({ ok: stopServer(req.pa
 app.post('/api/servers/:id/kill', (req, res) => res.json({ ok: stopServer(req.params.id, true) }));
 app.post('/api/servers/:id/restart', async (req, res) => {
   const id = req.params.id;
-  const proc = running.get(id);
-  if (proc?.child && proc.child.exitCode === null) {
-    stopServer(id);
-    await Promise.race([
-      new Promise(resolve => proc.child.once('exit', resolve)),
-      new Promise(resolve => setTimeout(resolve, 6500))
-    ]);
-    if (proc.child.exitCode === null) {
-      return res.status(504).json({ error: 'Proses lama belum berhenti. Gunakan Kill lalu coba Start kembali.' });
+  if (restartJobs.has(id)) return res.status(409).json({ error: 'Restart server ini sedang berlangsung.' });
+  const job = (async () => {
+    const proc = running.get(id);
+    if (proc?.child && proc.child.exitCode === null) {
+      // Matikan seluruh process group (shell + npm/node/python), lalu tunggu
+      // event close, bukan hanya exit shell. Ini mencegah proses lama masih
+      // memegang file/session lock ketika instance baru mulai.
+      proc.autoStopping = true;
+      proc.stopping = true;
+      signalProcessGroup(proc, 'SIGTERM');
+      const waitClose = ms => new Promise(resolve => {
+        if (proc.closed || proc.child.exitCode !== null) return resolve(true);
+        let timer;
+        const done = () => { clearTimeout(timer); proc.child.removeListener('close', done); resolve(true); };
+        proc.child.once('close', done);
+        timer = setTimeout(() => { proc.child.removeListener('close', done); resolve(false); }, ms);
+      });
+      let closed = await waitClose(6000);
+      if (!closed) {
+        sendLog(id, '[panel] Proses belum menutup; mengirim SIGKILL ke process group...\n');
+        signalProcessGroup(proc, 'SIGKILL');
+        closed = await waitClose(4000);
+      }
+      if (!closed && proc.child.exitCode === null) {
+        throw Object.assign(new Error('Proses lama masih hidup setelah SIGTERM dan SIGKILL. Restart dibatalkan agar tidak membuat instance ganda.'), { status: 504 });
+      }
+      clearTimeout(proc.forceKillTimer);
+      if (running.get(id) === proc) running.delete(id);
     }
+    // Pastikan tidak ada proses tercatat aktif sebelum startServer dipanggil.
+    const current = running.get(id);
+    if (current?.child && current.child.exitCode === null) {
+      throw Object.assign(new Error('Proses server masih aktif; restart dibatalkan.'), { status: 409 });
+    }
+    return startServer(id);
+  })();
+  restartJobs.set(id, job);
+  try {
+    const pid = await job;
+    res.json({ ok: true, pid, status: 'restarted' });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message });
+  } finally {
+    if (restartJobs.get(id) === job) restartJobs.delete(id);
   }
-  try { const pid = startServer(id); res.json({ ok: true, pid }); }
-  catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.delete('/api/servers/:id', (req, res) => {
   try { const id = req.params.id; stopServer(id, true); fs.rmSync(serverDir(id), { recursive: true, force: true }); res.json({ ok: true }); }
